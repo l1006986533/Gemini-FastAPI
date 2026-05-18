@@ -76,6 +76,25 @@ class Tool(BaseModel):
     type: Literal["function"]
     function: ToolFunctionDefinition
 
+    @model_validator(mode="before")
+    @classmethod
+    def normalize_codex_format(cls, data: Any) -> Any:
+        """Normalize Codex flattened format to standard nested format.
+
+        Codex sends: {"type": "function", "name": "x", "description": "x", "parameters": {...}}
+        Standard format: {"type": "function", "function": {"name": "x", "description": "x", "parameters": {...}}}
+        """
+        if isinstance(data, dict) and "function" not in data and "name" in data:
+            return {
+                "type": data.get("type", "function"),
+                "function": {
+                    k: data[k]
+                    for k in ("name", "description", "parameters")
+                    if k in data
+                },
+            }
+        return data
+
 
 class ToolChoiceFunctionDetail(BaseModel):
     """Detail of a tool choice function."""
@@ -88,6 +107,17 @@ class ToolChoiceFunction(BaseModel):
 
     type: Literal["function"]
     function: ToolChoiceFunctionDetail
+
+    @model_validator(mode="before")
+    @classmethod
+    def normalize_codex_format(cls, data: Any) -> Any:
+        """Normalize Codex flattened format to standard nested format."""
+        if isinstance(data, dict) and "function" not in data and "name" in data:
+            return {
+                "type": data.get("type", "function"),
+                "function": {"name": data["name"]},
+            }
+        return data
 
 
 class Usage(BaseModel):
@@ -181,6 +211,23 @@ class ResponseInputContent(BaseModel):
     annotations: list[dict[str, Any]] = Field(default_factory=list)
 
 
+class ResponseFunctionCallItem(BaseModel):
+    """Function call item in Responses API input (from assistant)."""
+
+    type: Literal["function_call"] = Field(default="function_call")
+    call_id: str = Field(default="")
+    name: str
+    arguments: str
+
+
+class ResponseFunctionCallOutputItem(BaseModel):
+    """Function call output item in Responses API input (tool result)."""
+
+    type: Literal["function_call_output"] = Field(default="function_call_output")
+    call_id: str
+    output: str
+
+
 class ResponseInputItem(BaseModel):
     """Single input item for Responses API."""
 
@@ -195,6 +242,17 @@ class ResponseToolChoice(BaseModel):
     type: Literal["function", "image_generation"]
     function: ToolChoiceFunctionDetail | None = Field(default=None)
 
+    @model_validator(mode="before")
+    @classmethod
+    def normalize_codex_format(cls, data: Any) -> Any:
+        """Normalize Codex flattened format to standard nested format."""
+        if isinstance(data, dict) and "function" not in data and "name" in data:
+            return {
+                "type": data.get("type", "function"),
+                "function": {"name": data["name"]},
+            }
+        return data
+
 
 class ResponseImageTool(BaseModel):
     """Image generation tool specification for Responses API."""
@@ -204,18 +262,25 @@ class ResponseImageTool(BaseModel):
     output_format: str | None = Field(default=None)
 
 
+class ResponseWebSearchTool(BaseModel):
+    """Web search tool from Codex — accepted but not natively supported."""
+
+    type: Literal["web_search"]
+    model_config = {"extra": "allow"}
+
+
 class ResponseCreateRequest(BaseModel):
     """Responses API request payload."""
 
     model: str
-    input: str | list[ResponseInputItem]
+    input: str | list[ResponseInputItem | ResponseFunctionCallItem | ResponseFunctionCallOutputItem]
     instructions: str | list[ResponseInputItem] | None = Field(default=None)
     temperature: float | None = Field(default=0.7)
     top_p: float | None = Field(default=1.0)
     max_output_tokens: int | None = Field(default=None)
     stream: bool | None = Field(default=False)
     tool_choice: str | ResponseToolChoice | None = Field(default=None)
-    tools: list[Tool | ResponseImageTool] | None = Field(default=None)
+    tools: list[Tool | ResponseImageTool | ResponseWebSearchTool] | None = Field(default=None)
     store: bool | None = Field(default=None)
     user: str | None = Field(default=None)
     response_format: dict[str, Any] | None = Field(default=None)
@@ -288,14 +353,16 @@ class ResponseImageGenerationCall(BaseModel):
 
 
 class ResponseToolCall(BaseModel):
-    """Tool call record emitted in Responses API."""
+    """Function call record emitted in Responses API."""
 
     id: str
-    type: Literal["tool_call"] = Field(default="tool_call")
+    type: Literal["function_call"] = Field(default="function_call")
     status: Literal["in_progress", "completed", "failed", "requires_action"] = Field(
         default="completed"
     )
-    function: FunctionCall
+    call_id: str = Field(default="")
+    name: str
+    arguments: str
 
 
 class ResponseTextFormat(BaseModel):
@@ -330,11 +397,11 @@ class ResponseCreateResponse(BaseModel):
         "requires_action",
     ] = Field(default="completed")
     tool_choice: str | ToolChoiceFunction | ResponseToolChoice = Field(default="auto")
-    tools: list[Tool | ResponseImageTool] = Field(default_factory=list)
+    tools: list[Tool | ResponseImageTool | ResponseWebSearchTool] = Field(default_factory=list)
     usage: ResponseUsage | None = Field(default=None)
     error: dict[str, Any] | None = Field(default=None)
     metadata: dict[str, Any] = Field(default_factory=dict)
-    input: str | list[ResponseInputItem] | None = Field(default=None)
+    input: str | list[ResponseInputItem | ResponseFunctionCallItem | ResponseFunctionCallOutputItem] | None = Field(default=None)
     text: ResponseTextConfig | None = Field(default_factory=ResponseTextConfig)
 
 

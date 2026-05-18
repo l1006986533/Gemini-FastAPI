@@ -3,7 +3,7 @@ name = "gemini-fastapi"
 version = "1.0.0"
 description = "FastAPI Server built on Gemini Web API"
 readme = "README.md"
-requires-python = "==3.13.*"
+requires-python = "==3.14.*"
 dependencies = [
     "curl-cffi>=0.14.0",
     "fastapi>=0.135.0",
@@ -62,3 +62,8 @@ extend-immutable-calls = [
 [tool.ruff.format]
 quote-style = "double"
 indent-style = "space"
+
+[tool.setuptools]
+# This tells setuptools exactly which top-level directories are 
+# part of your application.
+packages = ["app", "config"]

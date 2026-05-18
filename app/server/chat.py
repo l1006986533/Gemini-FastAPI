@@ -25,14 +25,18 @@ from app.models import (
     Choice,
     ContentItem,
     ConversationInStore,
+    FunctionCall,
     Message,
     ModelData,
     ModelListResponse,
     ResponseCreateRequest,
     ResponseCreateResponse,
+    ResponseFunctionCallItem,
+    ResponseFunctionCallOutputItem,
     ResponseImageGenerationCall,
     ResponseImageTool,
     ResponseInputContent,
+    ResponseWebSearchTool,
     ResponseInputItem,
     ResponseOutputContent,
     ResponseOutputMessage,
@@ -312,9 +316,10 @@ def _create_responses_standard_payload(
             [
                 ResponseToolCall(
                     id=call.id if hasattr(call, "id") else call["id"],
-                    type="tool_call",
+                    call_id=call.id if hasattr(call, "id") else call["id"],
                     status="completed",
-                    function=call.function if hasattr(call, "function") else call["function"],
+                    name=call.function.name if hasattr(call, "function") else call["function"]["name"],
+                    arguments=call.function.arguments if hasattr(call, "function") else call["function"]["arguments"],
                 )
                 for call in detected_tool_calls
             ]
@@ -333,7 +338,7 @@ def _create_responses_standard_payload(
         completed_at=now_ts,
         model=model_name,
         output=output_items,
-        status="completed",
+        status="requires_action" if detected_tool_calls else "completed",
         usage=usage,
         input=normalized_input or None,
         metadata=request.metadata or {},
@@ -662,8 +667,8 @@ def _prepare_messages_for_model(
 
 
 def _response_items_to_messages(
-    items: str | list[ResponseInputItem],
-) -> tuple[list[Message], str | list[ResponseInputItem]]:
+    items: str | list[ResponseInputItem | ResponseFunctionCallItem | ResponseFunctionCallOutputItem],
+) -> tuple[list[Message], str | list[ResponseInputItem | ResponseFunctionCallItem | ResponseFunctionCallOutputItem]]:
     """Convert Responses API input items into internal Message objects and normalized input."""
     messages: list[Message] = []
 
@@ -672,8 +677,47 @@ def _response_items_to_messages(
         logger.debug("Normalized Responses input: single string message.")
         return messages, items
 
-    normalized_input: list[ResponseInputItem] = []
+    normalized_input: list[ResponseInputItem | ResponseFunctionCallItem | ResponseFunctionCallOutputItem] = []
     for item in items:
+        # Handle function_call items (from assistant)
+        if isinstance(item, ResponseFunctionCallItem) or (
+            isinstance(item, dict) and item.get("type") == "function_call"
+        ):
+            call_id = item.call_id if hasattr(item, "call_id") else item.get("call_id", "")
+            name = item.name if hasattr(item, "name") else item["name"]
+            arguments = item.arguments if hasattr(item, "arguments") else item["arguments"]
+            tool_call = ToolCall(
+                id=call_id,
+                type="function",
+                function=FunctionCall(name=name, arguments=arguments),
+            )
+            messages.append(
+                Message(role="assistant", content=None, tool_calls=[tool_call])
+            )
+            normalized_input.append(
+                ResponseFunctionCallItem(
+                    call_id=call_id,
+                    name=name,
+                    arguments=arguments,
+                )
+            )
+            continue
+
+        # Handle function_call_output items (tool results)
+        if isinstance(item, ResponseFunctionCallOutputItem) or (
+            isinstance(item, dict) and item.get("type") == "function_call_output"
+        ):
+            call_id = item.call_id if hasattr(item, "call_id") else item["call_id"]
+            output = item.output if hasattr(item, "output") else item["output"]
+            messages.append(
+                Message(role="tool", tool_call_id=call_id, content=output)
+            )
+            normalized_input.append(
+                ResponseFunctionCallOutputItem(call_id=call_id, output=output)
+            )
+            continue
+
+        # Handle regular message items
         role = item.role
         content = item.content
         normalized_contents: list[ResponseInputContent] = []
@@ -911,6 +955,12 @@ async def _send_with_split(
 ) -> AsyncGenerator[ModelOutput] | ModelOutput:
     """Send text to Gemini, splitting or converting to attachment if too long."""
     effective_limit = _effective_max_chars_per_request()
+    logger.debug(f"[RAW_MODEL_INPUT] len={len(text)}, stream={stream}")
+    if len(text) <= 4000:
+        logger.debug(f"[RAW_MODEL_INPUT] text={text}")
+    else:
+        logger.debug(f"[RAW_MODEL_INPUT] head={text[:2000]}")
+        logger.debug(f"[RAW_MODEL_INPUT] tail={text[-2000:]}")
     if len(text) <= effective_limit:
         try:
             if stream:
@@ -1175,6 +1225,9 @@ def _create_real_streaming_response(
             if final_chunk.thoughts:
                 full_thoughts = final_chunk.thoughts
 
+        logger.debug(f"[RAW_MODEL_OUTPUT] thoughts: {reprlib.repr(full_thoughts)}")
+        logger.debug(f"[RAW_MODEL_OUTPUT] text: {reprlib.repr(full_text)}")
+
         if remaining_text := suppressor.flush():
             data = {
                 "id": completion_id,
@@ -1316,6 +1369,16 @@ def _create_responses_real_streaming_response(
             seq += 1
             return f"event: {etype}\ndata: {orjson.dumps(data).decode()}\n\n"
 
+        # Pre-serialize Pydantic models for JSON compatibility
+        serializable_tools = (
+            [t.model_dump(mode="json") for t in request.tools] if request.tools else []
+        )
+        serializable_tool_choice = (
+            request.tool_choice.model_dump(mode="json")
+            if hasattr(request.tool_choice, "model_dump")
+            else request.tool_choice or "auto"
+        )
+
         yield make_event(
             "response.created",
             {
@@ -1329,8 +1392,8 @@ def _create_responses_real_streaming_response(
                     "status": "in_progress",
                     "metadata": request.metadata or {},
                     "input": None,
-                    "tools": request.tools or [],
-                    "tool_choice": request.tool_choice or "auto",
+                    "tools": serializable_tools,
+                    "tool_choice": serializable_tool_choice,
                     "output": [],
                     "usage": None,
                 },
@@ -1516,6 +1579,9 @@ def _create_responses_real_streaming_response(
             if last.thoughts:
                 full_thoughts = last.thoughts
 
+        logger.debug(f"[RAW_MODEL_OUTPUT] thoughts: {reprlib.repr(full_thoughts)}")
+        logger.debug(f"[RAW_MODEL_OUTPUT] text: {reprlib.repr(full_text)}")
+
         remaining = suppressor.flush()
         if remaining and message_open:
             yield make_event(
@@ -1672,7 +1738,13 @@ def _create_responses_real_streaming_response(
                         logger.warning("Image processing failed in stream")
 
         for call in detected_tool_calls:
-            tc_item = ResponseToolCall(id=call.id, status="completed", function=call.function)
+            tc_item = ResponseToolCall(
+                id=call.id,
+                call_id=call.id,
+                status="completed",
+                name=call.function.name,
+                arguments=call.function.arguments,
+            )
             yield make_event(
                 "response.output_item.added",
                 {
@@ -1867,6 +1939,8 @@ async def create_chat_completion(
     try:
         thoughts = resp_or_stream.thoughts
         raw_clean = GeminiClientWrapper.extract_output(resp_or_stream, include_thoughts=False)
+        logger.debug(f"[RAW_MODEL_OUTPUT] thoughts: {reprlib.repr(thoughts)}")
+        logger.debug(f"[RAW_MODEL_OUTPUT] text: {reprlib.repr(raw_clean)}")
     except Exception as exc:
         logger.exception("Gemini output parsing failed.")
         raise HTTPException(
@@ -1954,6 +2028,8 @@ async def create_response(
                 standard_tools.append(t)
             elif isinstance(t, ResponseImageTool):
                 image_tools.append(t)
+            elif isinstance(t, ResponseWebSearchTool):
+                pass  # web_search is not natively supported, silently skip
             elif isinstance(t, dict):
                 if t.get("type") == "function":
                     standard_tools.append(Tool.model_validate(t))
@@ -2066,6 +2142,8 @@ async def create_response(
     try:
         thoughts = resp_or_stream.thoughts
         raw_clean = GeminiClientWrapper.extract_output(resp_or_stream, include_thoughts=False)
+        logger.debug(f"[RAW_MODEL_OUTPUT] thoughts: {reprlib.repr(thoughts)}")
+        logger.debug(f"[RAW_MODEL_OUTPUT] text: {reprlib.repr(raw_clean)}")
     except Exception as exc:
         logger.exception("Gemini parsing failed")
         raise HTTPException(
